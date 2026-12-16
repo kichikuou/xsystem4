@@ -25,6 +25,7 @@
 #include "system4/flat.h"
 
 #include "gfx/gfx.h"
+#include "reign.h"
 #include "sact.h"
 #include "scene.h"
 #include "sprite.h"
@@ -62,7 +63,13 @@ static void set_draw_filter_blend_func(int draw_filter)
 	}
 }
 
-static void parts_render_texture(struct texture *texture, mat4 mw_transform, Rectangle *rect, float blend_rate, vec3 add_color, vec3 multiply_color, int draw_filter, int alpha_clipper)
+static struct parts *alpha_clipper(struct parts *parts)
+{
+	int no = parts->global.alpha_clipper_parts_no;
+	return no ? parts_scene_try_get(parts->scene, no) : NULL;
+}
+
+static void parts_render_texture(struct texture *texture, mat4 mw_transform, Rectangle *rect, float blend_rate, vec3 add_color, vec3 multiply_color, int draw_filter, struct parts *clipper)
 {
 	mat4 wv_transform = WV_TRANSFORM(config.view_width, config.view_height);
 
@@ -83,9 +90,8 @@ static void parts_render_texture(struct texture *texture, mat4 mw_transform, Rec
 	glUniform3fv(parts_shader.multiply_color, 1, multiply_color);
 	glUniform1i(parts_shader.draw_filter, draw_filter);
 
-	struct parts *clipper = alpha_clipper ? parts_try_get(alpha_clipper) : NULL;
 	if (clipper) {
-		struct parts_common *c_common = &clipper->states[clipper->state].common;
+		struct parts_common *c_common = &clipper->sprites[clipper->state].common;
 
 		// Calculate the inverse of the clipper's world matrix.
 		mat4 clip_mw = GLM_MAT4_IDENTITY_INIT;
@@ -134,7 +140,7 @@ static void parts_render_text(struct parts *parts, struct parts_text *t)
 			mat4 mw_transform = WORLD_TRANSFORM(ch->t.w, ch->t.h, x, y);
 			Rectangle r = { 0, 0, ch->t.w, ch->t.h };
 			parts_render_texture(&ch->t, mw_transform, &r, blend_rate, add_color,
-					multiply_color, 0, parts->global.alpha_clipper_parts_no);
+					multiply_color, 0, alpha_clipper(parts));
 			x += ch->advance;
 		}
 		x = parts->global.pos.x + t->common.origin_offset.x;
@@ -144,35 +150,44 @@ static void parts_render_text(struct parts *parts, struct parts_text *t)
 
 static void parts_render_cg(struct parts *parts, struct parts_common *common)
 {
+	float rot_x = glm_rad(-parts->global.rotation.x);
+	float rot_y = glm_rad(parts->global.rotation.y);
+	if (cosf(rot_x) * cosf(rot_y) <= 0.000001f)
+		return;
+
 	set_draw_filter_blend_func(parts->draw_filter);
 
 	mat4 mw_transform = GLM_MAT4_IDENTITY_INIT;
 	glm_translate(mw_transform, (vec3) { parts->global.pos.x, parts->global.pos.y, 0 });
-	// FIXME: need perspective for 3D rotate
-	//glm_rotate_x(mw_transform, parts->rotation.x, mw_transform);
-	//glm_rotate_y(mw_transform, parts->rotation.y, mw_transform);
+	glm_rotate_x(mw_transform, rot_x, mw_transform);
+	glm_rotate_y(mw_transform, rot_y, mw_transform);
 	glm_rotate_z(mw_transform, glm_rad(parts->local.rotation.z), mw_transform);
 	glm_scale(mw_transform, (vec3){ parts->global.scale.x, parts->global.scale.y, 1.0 });
 	glm_translate(mw_transform, (vec3){ common->origin_offset.x, common->origin_offset.y, 0 });
 
+	// A scrollbar texture can be larger than the part.
+	float w = parts_is_scrollbar(parts) ? common->texture.w : common->w;
+	float h = parts_is_scrollbar(parts) ? common->texture.h : common->h;
 	switch (parts->sprite_deform) {
 	// Flip horizontally
 	case 1:
-		glm_translate(mw_transform, (vec3){ common->w, 0.0f, 0.0f });
-		glm_scale(mw_transform, (vec3){ -common->w, common->h, 1.0f });
+		glm_translate(mw_transform, (vec3){ w, 0.0f, 0.0f });
+		glm_scale(mw_transform, (vec3){ -w, h, 1.0f });
 		break;
 	// Flip vertically
 	case 2:
-		glm_translate(mw_transform, (vec3){ 0.0f, common->h, 0.0f });
-		glm_scale(mw_transform, (vec3){ common->w, -common->h, 1.0f });
+		glm_translate(mw_transform, (vec3){ 0.0f, h, 0.0f });
+		glm_scale(mw_transform, (vec3){ w, -h, 1.0f });
 		break;
 	default:
 		WARNING("Invalid sprite_deform: %d", parts->sprite_deform);
 	// No deform
 	case 0:
-		glm_scale(mw_transform, (vec3){ common->w, common->h, 1.0 });
+		glm_scale(mw_transform, (vec3){ w, h, 1.0 });
 		break;
 	}
+
+	mw_transform[0][2] = mw_transform[1][2] = mw_transform[2][2] = mw_transform[3][2] = 0.0f;
 
 	Rectangle r = common->surface_area;
 	if (!r.w && !r.h) {
@@ -191,7 +206,7 @@ static void parts_render_cg(struct parts *parts, struct parts_common *common)
 	};
 	parts_render_texture(&common->texture, mw_transform, &r, parts->global.alpha / 255.0,
 			add_color, multiply_color, parts->draw_filter,
-			parts->global.alpha_clipper_parts_no);
+			alpha_clipper(parts));
 
 	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
 }
@@ -201,7 +216,7 @@ struct emitter_render_ud {
 	mat4 transform;       // root * base * layer for this emitter+birth_frame
 	float parent_alpha;
 	vec2 align;
-	int alpha_clipper;
+	struct parts *alpha_clipper;
 	int draw_filter;
 	vec3 add_color;
 	vec3 mul_color;
@@ -274,19 +289,16 @@ static void render_flat_emitter(struct parts *parts, struct parts_flat *f,
 	for (int birth_frame = min_birth; birth_frame <= max_birth; birth_frame++) {
 		int age = local - birth_frame;
 
-		// Use the birth frame's key transform so particles stay at their
-		// birth position while the emitter moves.
-		struct flat_key_data_graphic *birth_key = &keys[birth_frame];
-		float layer_alpha = parent_alpha * birth_key->alpha / 255.0f;
+		struct flat_key_data_graphic key;
+		parts_flat_emitter_merge_key(em, &keys[birth_frame], &keys[local], &key);
+		float layer_alpha = parent_alpha * key.alpha / 255.0f;
 
 		struct flat_emitter_layer_effective eff;
-		parts_flat_emitter_resolve_layer(em, birth_key,
+		parts_flat_emitter_resolve_layer(em, &key,
 				parts_alpha, layer_alpha, &eff);
 
-		// Build per-birth-frame layer matrix from birth_key and the emitter's
-		// inherit_* flags.
 		mat4 layer_m;
-		parts_flat_build_layer_matrix(birth_key, eff.pos,
+		parts_flat_build_layer_matrix(&key, eff.pos,
 				eff.use_rotation, eff.use_scale, eff.use_origin,
 				eff.reverse_lr, eff.reverse_tb,
 				layer_m);
@@ -294,7 +306,7 @@ static void render_flat_emitter(struct parts *parts, struct parts_flat *f,
 		struct emitter_render_ud ud = {
 			.f = f,
 			.parent_alpha = eff.alpha,
-			.alpha_clipper = parts->global.alpha_clipper_parts_no,
+			.alpha_clipper = alpha_clipper(parts),
 			.draw_filter = eff.draw_filter,
 		};
 		glm_vec2_copy(align, ud.align);
@@ -353,7 +365,7 @@ static void render_flat_cg(struct parts *parts, Texture *tex,
 	glm_scale(render_m, (vec3){ tex->w, tex->h, 1.0f });
 
 	parts_render_texture(tex, render_m, &rect, ctx->alpha, ctx->add_color, ctx->mul_color,
-			ctx->draw_filter, parts->global.alpha_clipper_parts_no);
+			ctx->draw_filter, alpha_clipper(parts));
 
 	if (ctx->draw_filter != PARTS_DRAW_FILTER_NORMAL)
 		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
@@ -472,6 +484,9 @@ static void parts_render_3dlayer(struct parts *parts, struct parts_3dlayer *l)
 {
 	if (l->sprite_no < 0)
 		return;
+	struct RE_plugin *plugin = RE_get_plugin(l->plugin);
+	if (!plugin || plugin->suspended)
+		return;
 	struct sact_sprite *sp = sact_try_get_sprite(l->sprite_no);
 	if (!sp)
 		return;
@@ -523,7 +538,7 @@ static void parts_render_flash_shape(struct parts *parts, struct parts_flash *f,
 		(parts->global.multiply_color.b / 255.0f) * fixed16_to_float(obj->color_transform.mult_terms[2])
 	};
 	parts_render_texture(src, mw_transform, &r, blend_rate, add_color, multiply_color,
-			0, parts->global.alpha_clipper_parts_no);
+			0, alpha_clipper(parts));
 }
 
 static void parts_render_flash_sprite(struct parts *parts, struct parts_flash *f, struct parts_flash_object *obj, struct swf_tag_define_sprite *tag)
@@ -591,44 +606,41 @@ static void parts_render_flash(struct parts *parts, struct parts_flash *f)
 
 void parts_render(struct parts *parts)
 {
-	if (!parts->global.show)
-		return;
-	if (parts->message_window && !parts_message_window_show)
+	if (!parts_is_visible(parts))
 		return;
 	if (parts->linked_to >= 0) {
-		struct parts *link_parts = parts_get(parts->linked_to);
+		struct parts *link_parts = parts_scene_get(parts->scene, parts->linked_to);
 		if (!link_parts->is_hovered)
 			return;
 	}
 
 	// render
-	struct parts_state *state = &parts->states[parts->state];
-	switch (state->type) {
-	case PARTS_UNINITIALIZED:
-	case PARTS_RECT_DETECTION:
-	case PARTS_LAYOUT_BOX:
+	struct parts_sprite *sprite = &parts->sprites[parts->state];
+	switch (sprite->type) {
+	case PARTS_SPRITE_NONE:
+	case PARTS_SPRITE_RECT_DETECTION:
 		break;
-	case PARTS_CG:
-	case PARTS_ANIMATION:
-	case PARTS_NUMERAL:
-	case PARTS_HGAUGE:
-	case PARTS_VGAUGE:
-	case PARTS_CONSTRUCTION_PROCESS:
-	case PARTS_MOVIE:
-		if (state->common.texture.handle)
-			parts_render_cg(parts, &state->common);
+	case PARTS_SPRITE_CG:
+	case PARTS_SPRITE_ANIMATION:
+	case PARTS_SPRITE_NUMERAL:
+	case PARTS_SPRITE_HGAUGE:
+	case PARTS_SPRITE_VGAUGE:
+	case PARTS_SPRITE_CONSTRUCTION_PROCESS:
+	case PARTS_SPRITE_MOVIE:
+		if (sprite->common.texture.handle)
+			parts_render_cg(parts, &sprite->common);
 		break;
-	case PARTS_TEXT:
-		parts_render_text(parts, &state->text);
+	case PARTS_SPRITE_TEXT:
+		parts_render_text(parts, &sprite->text);
 		break;
-	case PARTS_FLASH:
-		parts_render_flash(parts, &state->flash);
+	case PARTS_SPRITE_FLASH:
+		parts_render_flash(parts, &sprite->flash);
 		break;
-	case PARTS_FLAT:
-		parts_render_flat(parts, &state->flat);
+	case PARTS_SPRITE_FLAT:
+		parts_render_flat(parts, &sprite->flat);
 		break;
-	case PARTS_3DLAYER:
-		parts_render_3dlayer(parts, &state->layer3d);
+	case PARTS_SPRITE_3DLAYER:
+		parts_render_3dlayer(parts, &sprite->layer3d);
 		break;
 	}
 }
@@ -651,7 +663,7 @@ void parts_engine_render(possibly_unused struct sprite *_)
 	}
 }
 
-void parts_sprite_render(struct sprite *sp)
+void parts_sp_render(struct sprite *sp)
 {
 	parts_render((struct parts*)sp);
 }
@@ -662,7 +674,10 @@ void parts_render_update(void)
 {
 	if (pe_dirty) {
 		struct parts *p;
-		PARTS_LIST_FOREACH(p) {
+		TAILQ_FOREACH(p, &parts_main_scene.parts, parts_list_entry) {
+			scene_sprite_dirty(&p->sp);
+		}
+		TAILQ_FOREACH(p, &parts_back_scene.parts, parts_list_entry) {
 			scene_sprite_dirty(&p->sp);
 		}
 		pe_dirty = false;

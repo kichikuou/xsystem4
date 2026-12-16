@@ -1886,33 +1886,36 @@ static bool TapirEngine_OptimizeInstancePathLine(int plugin, int instance)
 	return RE_instance_optimize_path_line(get_instance(plugin, instance));
 }
 
+static void set_path_line_arrays(const vec3 *points, int nr_points, struct page **x_array, struct page **y_array, struct page **z_array)
+{
+	struct page **arrays[3] = { x_array, y_array, z_array };
+	for (int i = 0; i < 3; i++) {
+		if (*arrays[i]) {
+			delete_page_vars(*arrays[i]);
+			free_page(*arrays[i]);
+			*arrays[i] = NULL;
+		}
+	}
+	if (nr_points == 0)
+		return;
+	union vm_value dim = { .i = nr_points };
+	*x_array = alloc_array(1, &dim, AIN_ARRAY_FLOAT, 0, false);
+	*y_array = alloc_array(1, &dim, AIN_ARRAY_FLOAT, 0, false);
+	*z_array = alloc_array(1, &dim, AIN_ARRAY_FLOAT, 0, false);
+	for (int i = 0; i < nr_points; i++) {
+		(*x_array)->values[i].f = points[i][0];
+		(*y_array)->values[i].f = points[i][1];
+		(*z_array)->values[i].f = -points[i][2];
+	}
+}
+
 static bool TapirEngine_GetInstancePathLine(int plugin, int instance, struct page **x_array, struct page **y_array, struct page **z_array)
 {
 	int nr_path_points;
 	const vec3 *path_points = RE_instance_get_path_line(get_instance(plugin, instance), &nr_path_points);
 	if (!path_points)
 		return false;
-	if (*x_array) {
-		delete_page_vars(*x_array);
-		free_page(*x_array);
-	}
-	if (*y_array) {
-		delete_page_vars(*y_array);
-		free_page(*y_array);
-	}
-	if (*z_array) {
-		delete_page_vars(*z_array);
-		free_page(*z_array);
-	}
-	union vm_value dim = { .i = nr_path_points };
-	*x_array = alloc_array(1, &dim, AIN_ARRAY_FLOAT, 0, false);
-	*y_array = alloc_array(1, &dim, AIN_ARRAY_FLOAT, 0, false);
-	*z_array = alloc_array(1, &dim, AIN_ARRAY_FLOAT, 0, false);
-	for (int i = 0; i < nr_path_points; i++) {
-		(*x_array)->values[i].f = path_points[i][0];
-		(*y_array)->values[i].f = path_points[i][1];
-		(*z_array)->values[i].f = -path_points[i][2];
-	}
+	set_path_line_arrays(path_points, nr_path_points, x_array, y_array, z_array);
 	return true;
 }
 
@@ -2376,7 +2379,17 @@ static bool SealEngine_IsExistInstanceData(int plugin, int instance, struct stri
 }
 
 //bool SealEngine_GetInstanceName(int PluginNumber, int InstanceNumber, struct string **pIName);
-//bool SealEngine_GetInstancePos(int PluginNumber, int InstanceNumber, float *pX, float *pY, float *pZ);
+
+static bool SealEngine_GetInstancePos(int plugin, int instance, float *x, float *y, float *z)
+{
+	struct RE_instance *ri = get_instance(plugin, instance);
+	if (!ri)
+		return false;
+	*x = ri->pos[0];
+	*y = ri->pos[1];
+	*z = -ri->pos[2];
+	return true;
+}
 
 static bool SealEngine_GetInstanceAngle(int plugin, int instance, float *angle)
 {
@@ -2605,12 +2618,55 @@ static bool SealEngine_GetEdgeColor(int PluginNumber, float *ColorR, float *Colo
 	*ColorB = p->edge_color[2];
 	return true;
 }
-//bool SealEngine_Calc2DDetectionHeight(int PluginNumber, float X, float Z, float *Height);
-//bool SealEngine_Calc2DDetection(int PluginNumber, float X0, float Y0, float Z0, float X1, float Y1, float Z1, float Radius, float *X2, float *Y2, float *Z2);
-//bool SealEngine_Calc2DDetectionIntersectEyeVector(int PluginNumber, int ViewX, int ViewY, float *X, float *Y, float *Z);
-//bool SealEngine_FindPath(int PluginNumber, float StartX, float StartY, float StartZ, float GoalX, float GoalY, float GoalZ);
-//bool SealEngine_GetPathLine(int PluginNumber, struct page **pIXArray, struct page **pIYArray, struct page **pIZArray);
-//bool SealEngine_GetOptimizedPathLine(int PluginNumber, struct page **pIXArray, struct page **pIYArray, struct page **pIZArray);
+
+static bool SealEngine_Calc2DDetectionHeight(int plugin, float x, float z, float *height)
+{
+	struct RE_plugin *rp = RE_get_plugin(plugin);
+	if (!rp)
+		return false;
+	*height = RE_plugin_calc_2d_detection_height(rp, x, -z);
+	return true;
+}
+
+static bool SealEngine_Calc2DDetection(int plugin, float x0, float y0, float z0, float x1, float y1, float z1, float radius, float *x2, float *y2, float *z2)
+{
+	vec3 start = { x0, y0, -z0 };
+	vec3 end = { x1, y1, -z1 };
+	vec3 out;
+	if (!RE_plugin_calc_2d_detection(RE_get_plugin(plugin), start, end, radius, out))
+		return false;
+	*x2 = out[0];
+	*y2 = out[1];
+	*z2 = -out[2];
+	return true;
+}
+
+static bool SealEngine_Calc2DDetectionIntersectEyeVector(int plugin, int view_x, int view_y, float *x, float *y, float *z)
+{
+	vec3 out;
+	if (!RE_plugin_calc_2d_detection_intersect_eye_vector(RE_get_plugin(plugin), view_x, view_y, out))
+		return false;
+	*x = out[0];
+	*y = out[1];
+	*z = -out[2];
+	return true;
+}
+
+static bool SealEngine_FindPath(int plugin, float start_x, float start_y, float start_z, float goal_x, float goal_y, float goal_z)
+{
+	vec3 start = { start_x, start_y, -start_z };
+	vec3 goal = { goal_x, goal_y, -goal_z };
+	return RE_plugin_find_path(RE_get_plugin(plugin), start, goal);
+}
+
+static bool SealEngine_GetPathLine(int plugin, struct page **x_array, struct page **y_array, struct page **z_array)
+{
+	struct RE_plugin *rp = RE_get_plugin(plugin);
+	if (!rp)
+		return false;
+	set_path_line_arrays(rp->path_points, rp->nr_path_points, x_array, y_array, z_array);
+	return true;
+}
 
 static bool SealEngine_TransformPosToViewPos(int PluginNumber, float x, float y, float z, int *view_x, int *view_y)
 {
@@ -2651,7 +2707,7 @@ HLL_QUIET_UNIMPLEMENTED(false, bool, SealEngine, IsThreadLoadingMode, int Plugin
 	    HLL_TODO_EXPORT(SaveInstance, SealEngine_SaveInstance), \
 	    HLL_EXPORT(IsExistInstanceData, SealEngine_IsExistInstanceData), \
 	    HLL_TODO_EXPORT(GetInstanceName, SealEngine_GetInstanceName), \
-	    HLL_TODO_EXPORT(GetInstancePos, SealEngine_GetInstancePos), \
+	    HLL_EXPORT(GetInstancePos, SealEngine_GetInstancePos), \
 	    HLL_EXPORT(GetInstanceAngle, SealEngine_GetInstanceAngle), \
 	    HLL_EXPORT(GetInstanceAngleP, SealEngine_GetInstanceAngleP), \
 	    HLL_EXPORT(GetInstanceAngleB, SealEngine_GetInstanceAngleB), \
@@ -2737,12 +2793,12 @@ HLL_QUIET_UNIMPLEMENTED(false, bool, SealEngine, IsThreadLoadingMode, int Plugin
 	    HLL_EXPORT(GetEdgeReductionRate, SealEngine_GetEdgeReductionRate), \
 	    HLL_EXPORT(SetEdgeColor, SealEngine_SetEdgeColor), \
 	    HLL_EXPORT(GetEdgeColor, SealEngine_GetEdgeColor), \
-	    HLL_TODO_EXPORT(Calc2DDetectionHeight, SealEngine_Calc2DDetectionHeight), \
-	    HLL_TODO_EXPORT(Calc2DDetection, SealEngine_Calc2DDetection), \
-	    HLL_TODO_EXPORT(Calc2DDetectionIntersectEyeVector, SealEngine_Calc2DDetectionIntersectEyeVector), \
-	    HLL_TODO_EXPORT(FindPath, SealEngine_FindPath), \
-	    HLL_TODO_EXPORT(GetPathLine, SealEngine_GetPathLine), \
-	    HLL_TODO_EXPORT(GetOptimizedPathLine, SealEngine_GetOptimizedPathLine), \
+	    HLL_EXPORT(Calc2DDetectionHeight, SealEngine_Calc2DDetectionHeight), \
+	    HLL_EXPORT(Calc2DDetection, SealEngine_Calc2DDetection), \
+	    HLL_EXPORT(Calc2DDetectionIntersectEyeVector, SealEngine_Calc2DDetectionIntersectEyeVector), \
+	    HLL_EXPORT(FindPath, SealEngine_FindPath), \
+	    HLL_EXPORT(GetPathLine, SealEngine_GetPathLine), \
+	    HLL_EXPORT(GetOptimizedPathLine, SealEngine_GetPathLine), \
 	    HLL_EXPORT(TransformPosToViewPos, SealEngine_TransformPosToViewPos), \
 	    HLL_EXPORT(ResetLightParam, SealEngine_ResetLightParam), \
 	    HLL_EXPORT(SetLightParam, SealEngine_SetLightParam), \

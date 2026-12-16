@@ -35,6 +35,8 @@ struct collider_triangle {
 struct collider_edge {
 	vec2 vertices[2];  // xz coordinates
 	vec2 aabb[2];
+	vec2 normal;  // unit vector that points away from the mesh
+	int triangle;
 };
 
 static struct collider_triangle *fill_triangles(struct collider_triangle *t, struct pol_mesh *mesh)
@@ -129,6 +131,14 @@ static void init_edges(struct collider *collider, struct pol_mesh *mesh)
 		edge->vertices[1][1] = mesh->vertices[v2].pos[2];
 		glm_vec2_minv(edge->vertices[0], edge->vertices[1], edge->aabb[0]);
 		glm_vec2_maxv(edge->vertices[0], edge->vertices[1], edge->aabb[1]);
+		edge->triangle = table[i] - 1;
+		struct collider_triangle *t = &collider->triangles[edge->triangle];
+		vec2 to_center = { t->center[0] - edge->vertices[0][0], t->center[2] - edge->vertices[0][1] };
+		edge->normal[0] = edge->vertices[1][1] - edge->vertices[0][1];
+		edge->normal[1] = edge->vertices[0][0] - edge->vertices[1][0];
+		if (glm_vec2_dot(edge->normal, to_center) > 0.f)
+			glm_vec2_negate(edge->normal);
+		glm_vec2_normalize(edge->normal);
 		edge++;
 	}
 	assert(edge == collider->edges + nr_edges);
@@ -154,6 +164,7 @@ struct collider *collider_create_raycast(struct pol_mesh **meshes, int nr_meshes
 	struct collider_triangle *t = collider->triangles;
 	for (int i = 0; i < nr_meshes; i++)
 		t = fill_triangles(t, meshes[i]);
+	collider->raycast_only = true;
 	return collider;
 }
 
@@ -243,22 +254,37 @@ static bool segments_intersect(vec2 p0, vec2 p1, vec2 q0, vec2 q1)
 	return (t >= 0.f && t <= 1.f && u >= 0.f && u <= 1.f);
 }
 
-bool check_collision(struct collider *collider, vec2 p0, vec2 p1, float radius, vec2 out)
+static bool placed_colliders_contain(struct placed_collider *colliders, int nr_colliders, int skip, vec2 xz)
 {
-	if (find_triangle(collider, p1)) {
+	for (int i = 0; i < nr_colliders; i++) {
+		if (i == skip)
+			continue;
+		vec2 local;
+		glm_vec2_sub(xz, colliders[i].offset, local);
+		if (find_triangle(colliders[i].collider, local))
+			return true;
+	}
+	return false;
+}
+
+bool check_collision_multi(struct placed_collider *colliders, int nr_colliders, vec2 p0, vec2 p1, float radius, vec2 out)
+{
+	if (placed_colliders_contain(colliders, nr_colliders, -1, p1)) {
 		glm_vec2_copy(p1, out);
 	} else {
-		if (!find_triangle(collider, p0))
+		if (!placed_colliders_contain(colliders, nr_colliders, -1, p0))
 			return false;
 		// Find a point on the "collision" mesh, using binary search.
 		vec2 good, bad;
 		glm_vec2_copy(p0, good);
 		glm_vec2_copy(p1, bad);
 		float w = glm_vec2_distance(good, bad);
-		while (w > radius) {
+		// Radius zero is used to test paths. Bound the search even when the
+		// midpoint can no longer be represented distinctly from an endpoint.
+		for (int i = 0; i < 32 && w > radius; i++) {
 			vec2 mid;
 			glm_vec2_center(good, bad, mid);
-			if (find_triangle(collider, mid)) {
+			if (placed_colliders_contain(colliders, nr_colliders, -1, mid)) {
 				glm_vec2_copy(mid, good);
 			} else {
 				glm_vec2_copy(mid, bad);
@@ -268,17 +294,33 @@ bool check_collision(struct collider *collider, vec2 p0, vec2 p1, float radius, 
 		glm_vec2_copy(good, out);
 	}
 
-	// Ensure that `out` is at least `radius` away from any boundary edge.
+	// Ensure that `out` is at least `radius` away from any boundary edge,
+	// except the edges where another collider continues the surface.
+	const float seam_tolerance = 0.01f;
 	vec2 aabb[2];
 	glm_vec2_subs(out, radius, aabb[0]);
 	glm_vec2_adds(out, radius, aabb[1]);
-	for (int i = 0; i < collider->nr_edges; i++) {
-		struct collider_edge *e = &collider->edges[i];
-		if (!glm_aabb2d_aabb(e->aabb, aabb))
-			continue;
-		vec2 q;
-		float sq_distance = distance2_point_to_segment(out, e->vertices[0], e->vertices[1], q);
-		if (sq_distance < radius * radius) {
+	for (int c = 0; c < nr_colliders; c++) {
+		struct collider *collider = colliders[c].collider;
+		float *offset = colliders[c].offset;
+		for (uint32_t i = 0; i < collider->nr_edges; i++) {
+			struct collider_edge *e = &collider->edges[i];
+			vec2 v0, v1, edge_aabb[2];
+			glm_vec2_add(e->vertices[0], offset, v0);
+			glm_vec2_add(e->vertices[1], offset, v1);
+			glm_vec2_add(e->aabb[0], offset, edge_aabb[0]);
+			glm_vec2_add(e->aabb[1], offset, edge_aabb[1]);
+			if (!glm_aabb2d_aabb(edge_aabb, aabb))
+				continue;
+			vec2 q;
+			float sq_distance = distance2_point_to_segment(out, v0, v1, q);
+			if (sq_distance >= radius * radius)
+				continue;
+			vec2 outside;
+			glm_vec2_copy(q, outside);
+			glm_vec2_muladds(e->normal, seam_tolerance, outside);
+			if (placed_colliders_contain(colliders, nr_colliders, c, outside))
+				continue;
 			// out = q + normalize(out - q) * radius
 			vec2 v;
 			glm_vec2_sub(out, q, v);
@@ -291,6 +333,12 @@ bool check_collision(struct collider *collider, vec2 p0, vec2 p1, float radius, 
 		}
 	}
 	return true;
+}
+
+bool check_collision(struct collider *collider, vec2 p0, vec2 p1, float radius, vec2 out)
+{
+	struct placed_collider placed = { .collider = collider };
+	return check_collision_multi(&placed, 1, p0, p1, radius, out);
 }
 
 bool collider_raycast(struct collider *collider, vec3 origin, vec3 direction, vec3 out)
@@ -327,6 +375,7 @@ struct pathfinder {
 	struct pathfinder_node *nodes;  // indexed by triangle index
 	struct frontier *frontiers;  // min-heap
 	int nr_frontiers;
+	int frontiers_capacity;
 };
 
 static int frontier_pop(struct pathfinder *pf)
@@ -362,6 +411,10 @@ static int frontier_pop(struct pathfinder *pf)
 
 static void frontier_push(struct pathfinder *pf, int index, float f_score)
 {
+	if (pf->nr_frontiers == pf->frontiers_capacity) {
+		pf->frontiers_capacity *= 2;
+		pf->frontiers = xrealloc(pf->frontiers, pf->frontiers_capacity * sizeof(struct frontier));
+	}
 	pf->frontiers[pf->nr_frontiers++] = (struct frontier){ index, f_score };
 	int i = pf->nr_frontiers - 1;
 	while (i > 0) {
@@ -410,7 +463,8 @@ bool collider_find_path(struct collider *collider, vec3 start, vec3 goal, mat4 v
 	pf.nodes[start_i].pred = -1;
 	pf.nodes[start_i].g_score = 0.f;
 	pf.nodes[start_i].state = IN_FRONTIER;
-	pf.frontiers = xcalloc(collider->nr_triangles, sizeof(struct frontier));
+	pf.frontiers_capacity = collider->nr_triangles;
+	pf.frontiers = xcalloc(pf.frontiers_capacity, sizeof(struct frontier));
 	pf.nr_frontiers = 0;
 	frontier_push(&pf, start_i, glm_vec3_distance(start_t->center, goal_t->center));
 
@@ -531,4 +585,96 @@ bool collider_optimize_path(struct collider *collider)
 	glm_vec3_copy(points[nr_points - 1], collider->path_points[collider->nr_path_points++]);
 	free(points);
 	return true;
+}
+
+#define MERGE_POSITION_EPSILON2 0.001f
+
+struct open_edge {
+	struct collider_edge edge;
+	bool linked;
+};
+
+static bool open_edges_match(struct open_edge *e1, struct open_edge *e2)
+{
+	vec2 *a = e1->edge.vertices;
+	vec2 *b = e2->edge.vertices;
+	return (glm_vec2_distance2(a[0], b[0]) <= MERGE_POSITION_EPSILON2 &&
+		glm_vec2_distance2(a[1], b[1]) <= MERGE_POSITION_EPSILON2) ||
+	       (glm_vec2_distance2(a[0], b[1]) <= MERGE_POSITION_EPSILON2 &&
+		glm_vec2_distance2(a[1], b[0]) <= MERGE_POSITION_EPSILON2);
+}
+
+static int compare_open_edges(const void *a, const void *b)
+{
+	float x1 = ((const struct open_edge *)a)->edge.aabb[0][0];
+	float x2 = ((const struct open_edge *)b)->edge.aabb[0][0];
+	return (x1 > x2) - (x1 < x2);
+}
+
+// Translates each collider by its offset and joins them into one collider.
+// Two boundary edges become neighbors when their end points are at the same
+// xz positions.
+struct collider *collider_merge(struct collider **colliders, vec3 *offsets, int nr_colliders)
+{
+	struct collider *merged = xcalloc(1, sizeof(struct collider));
+	int nr_open = 0;
+	for (int i = 0; i < nr_colliders; i++) {
+		merged->nr_triangles += colliders[i]->nr_triangles;
+		nr_open += colliders[i]->nr_edges;
+	}
+	merged->triangles = xcalloc(merged->nr_triangles, sizeof(struct collider_triangle));
+	struct open_edge *open = xcalloc(nr_open + 1, sizeof(struct open_edge));
+
+	struct collider_triangle *t = merged->triangles;
+	struct open_edge *e = open;
+	int first_triangle = 0;
+	for (int i = 0; i < nr_colliders; i++) {
+		vec2 offset_xz = { offsets[i][0], offsets[i][2] };
+		for (uint32_t j = 0; j < colliders[i]->nr_triangles; j++, t++) {
+			*t = colliders[i]->triangles[j];
+			for (int k = 0; k < 3; k++) {
+				glm_vec3_add(t->vertices[k], offsets[i], t->vertices[k]);
+				if (t->neighbors[k] != -1)
+					t->neighbors[k] += first_triangle;
+			}
+			glm_vec3_add(t->center, offsets[i], t->center);
+			glm_vec2_add(t->aabb[0], offset_xz, t->aabb[0]);
+			glm_vec2_add(t->aabb[1], offset_xz, t->aabb[1]);
+			t->intercept += offsets[i][1] - glm_vec2_dot(t->slope, offset_xz);
+		}
+		for (uint32_t j = 0; j < colliders[i]->nr_edges; j++, e++) {
+			e->edge = colliders[i]->edges[j];
+			for (int k = 0; k < 2; k++) {
+				glm_vec2_add(e->edge.vertices[k], offset_xz, e->edge.vertices[k]);
+				glm_vec2_add(e->edge.aabb[k], offset_xz, e->edge.aabb[k]);
+			}
+			e->edge.triangle += first_triangle;
+		}
+		first_triangle += colliders[i]->nr_triangles;
+	}
+
+	// The minimum x of matching edges differ by sqrt(MERGE_POSITION_EPSILON2) or less.
+	qsort(open, nr_open, sizeof(struct open_edge), compare_open_edges);
+	const float max_dx = sqrtf(MERGE_POSITION_EPSILON2);
+	for (int a = 0; a < nr_open; a++) {
+		if (open[a].linked)
+			continue;
+		for (int b = a + 1; b < nr_open && open[b].edge.aabb[0][0] - open[a].edge.aabb[0][0] <= max_dx; b++) {
+			if (open[b].linked || open[b].edge.triangle == open[a].edge.triangle)
+				continue;
+			if (open_edges_match(&open[a], &open[b])) {
+				link_neighbors(merged, open[a].edge.triangle, open[b].edge.triangle);
+				open[a].linked = open[b].linked = true;
+				break;
+			}
+		}
+	}
+
+	merged->edges = xcalloc(nr_open + 1, sizeof(struct collider_edge));
+	for (int i = 0; i < nr_open; i++) {
+		if (!open[i].linked)
+			merged->edges[merged->nr_edges++] = open[i].edge;
+	}
+	free(open);
+	return merged;
 }

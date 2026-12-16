@@ -14,13 +14,19 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <string.h>
+
 #include "system4.h"
+#include "system4/string.h"
 
 #include "asset_manager.h"
 #include "audio.h"
 #include "input.h"
 #include "xsystem4.h"
 #include "parts_internal.h"
+
+// Evenicle's PartsEngine plays all parts sounds through this SE ID.
+#define PARTS_SE_ID 3
 
 // true between calls to BeginClick and EndClick
 bool parts_began_click = false;
@@ -41,13 +47,36 @@ static Point drag_initial_pos;
 static Point drag_start_cursor;
 static struct parts *drop_target = NULL;
 
+static bool whole_keys[VK_NR_KEYCODES];
+
+static void parts_update_whole_input(void)
+{
+	if (!parts_began_click || !parts_multi_controller)
+		return;
+	for (int code = 1; code < VK_NR_KEYCODES; code++) {
+		bool down = key_is_down(code);
+		if (down && !whole_keys[code])
+			parts_msg_push(NULL, PARTS_MSG_KEY_TRIGGER, "i", code);
+		if (down) {
+			parts_msg_push(NULL, PARTS_MSG_KEY_DOWN, "i", code);
+			if (!whole_keys[code])
+				parts_msg_push(NULL, PARTS_MSG_KEY_PRESS, "i", code);
+		} else if (whole_keys[code]) {
+			parts_msg_push(NULL, PARTS_MSG_KEY_UP, "i", code);
+		}
+		whole_keys[code] = down;
+	}
+	int forward, back;
+	mouse_get_wheel(&forward, &back);
+	if (forward || back) {
+		// Do not clear the wheel count here. The game script clears it.
+		parts_msg_push(NULL, PARTS_MSG_MOUSE_WHEEL, "ii", forward, back);
+	}
+}
+
 static bool parts_hittest(struct parts *parts, int state, Point pos)
 {
-	Rectangle hitbox = parts->states[state].common.hitbox;
-	if (parts->parent) {
-		hitbox.x += parts->parent->global.pos.x;
-		hitbox.y += parts->parent->global.pos.y;
-	}
+	Rectangle hitbox = parts_get_hitbox(parts, state);
 	return SDL_PointInRect(&pos, &hitbox);
 }
 
@@ -66,11 +95,19 @@ void parts_input_reset_drag(struct parts *parts)
 		drop_target = NULL;
 }
 
+static void play_parts_sound(int sound_no, struct string *sound_name)
+{
+	audio_play_sound(sound_no);
+	if (sound_name && sound_name->size > 0)
+		audio_se_play(PARTS_SE_ID, sound_name);
+}
+
 static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clicking,
 		int passed_time, bool *hover_consumed, bool *click_consumed)
 {
 	// Always use DEFAULT state hitbox regardless of the current display state.
-	bool is_hovered = parts_hittest(parts, PARTS_STATE_DEFAULT, cur_pos)
+	bool is_hovered = parts_is_visible(parts)
+		&& parts_hittest(parts, PARTS_STATE_DEFAULT, cur_pos)
 		&& !*hover_consumed;
 
 	bool was_hovered = parts->is_hovered;
@@ -82,6 +119,13 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 
 	if (parts->linked_from >= 0 && is_hovered != was_hovered) {
 		parts_dirty(parts_get(parts->linked_from));
+	}
+	if (parts_is_scrollbar(parts)) {
+		bool trigger = parts_began_click && cur_clicking && !prev_clicking && !*click_consumed;
+		parts_scrollbar_mouse(parts, cur_pos, cur_clicking, trigger, is_hovered, passed_time);
+		if (trigger && is_hovered)
+			*click_consumed = true;
+		return;
 	}
 
 	if (!parts_began_click)
@@ -112,10 +156,10 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 		return;
 	}
 
-	bool click_eligible = parts->clickable || !parts->pass_cursor;
+	bool click_eligible = parts_is_button(parts) || parts->clickable || !parts->pass_cursor;
 	if (!click_eligible || *click_consumed) {
 		if (!was_hovered)
-			audio_play_sound(parts->on_cursor_sound);
+			play_parts_sound(parts->on_cursor_sound, parts->sound_names[PARTS_STATE_HOVERED]);
 		parts_set_state(parts, PARTS_STATE_HOVERED);
 		return;
 	}
@@ -142,21 +186,28 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 		parts_set_state(parts, PARTS_STATE_CLICKED);
 	} else {
 		if (!was_hovered) {
-			audio_play_sound(parts->on_cursor_sound);
+			play_parts_sound(parts->on_cursor_sound, parts->sound_names[PARTS_STATE_HOVERED]);
 		}
 		parts_set_state(parts, PARTS_STATE_HOVERED);
 	}
 
 	// click event: only if the click down event had same parts number
-	if (parts->clickable && prev_clicking && !cur_clicking
+	if ((parts_is_button(parts) || parts->clickable) && prev_clicking && !cur_clicking
 			&& click_down_parts == parts->no) {
-		audio_play_sound(parts->on_click_sound);
-		clicked_parts = parts->no;
+		play_parts_sound(parts->on_click_sound, parts->sound_names[PARTS_STATE_CLICKED]);
+		// Button widgets do not publish their click numbers through GetClickNumber.
+		if (!parts_is_button(parts))
+			clicked_parts = parts->no;
 
-		parts_msg_push(parts, PARTS_MSG_MOUSE_CLICK,
-				"iii", cur_pos.x, cur_pos.y, VK_LBUTTON);
+		if (parts->type != PARTS_TYPE_BUTTON || parts->widget.button->enabled)
+			parts_msg_push(parts, PARTS_MSG_MOUSE_CLICK,
+					"iii", cur_pos.x, cur_pos.y, VK_LBUTTON);
 		parts_msg_push(parts, PARTS_MSG_KEY_UP, "i", VK_LBUTTON);
 	}
+	// A checkbox toggles on left-button release while hovered.
+	if (parts->type == PARTS_TYPE_CHECKBOX && prev_clicking && !cur_clicking
+			&& click_down_parts == parts->no)
+		parts_checkbox_click(parts, cur_pos);
 }
 
 void PE_UpdateInputState(int passed_time)
@@ -164,6 +215,7 @@ void PE_UpdateInputState(int passed_time)
 	Point cur_pos;
 	bool cur_clicking = key_is_down(VK_LBUTTON);
 	mouse_get_pos(&cur_pos.x, &cur_pos.y);
+	parts_update_whole_input();
 
 	bool hover_consumed = false;
 	bool click_consumed = false;
@@ -310,10 +362,26 @@ bool PE_SetPartsClickSoundNumber(int parts_no, int sound_no)
 	return true;
 }
 
+void PE_SetPartsSoundName(int parts_no, struct string *sound_name, int state)
+{
+	if (!parts_state_valid(--state))
+		return;
+	struct parts *parts = parts_get(parts_no);
+	if (parts->sound_names[state])
+		free_string(parts->sound_names[state]);
+	parts->sound_names[state] = string_ref(sound_name);
+}
+
 bool PE_SetClickMissSoundNumber(possibly_unused int sound_no)
 {
 	UNIMPLEMENTED("(%d)", sound_no);
 	return true;
+}
+
+void PE_SetClickMissSoundName(struct string *sound_name)
+{
+	if (sound_name->size > 0)
+		UNIMPLEMENTED("(%s)", display_sjis0(sound_name->text));
 }
 
 void PE_BeginInput(void)
@@ -324,6 +392,11 @@ void PE_BeginInput(void)
 void PE_EndInput(void)
 {
 	parts_began_click = false;
+	struct parts *parts;
+	PARTS_LIST_FOREACH(parts) {
+		parts_widget_end_input(parts);
+	}
+	memset(whole_keys, 0, sizeof(whole_keys));
 	clicked_parts = 0;
 	drag_state_reset();
 }

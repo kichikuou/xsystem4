@@ -41,6 +41,7 @@ static struct RE_instance *create_instance(struct RE_plugin *plugin)
 {
 	struct RE_instance *instance = xcalloc_aligned(1, struct RE_instance);
 	instance->plugin = plugin;
+	instance->draw = true;
 	instance->draw_edge = plugin->version == RE_TAPIR_PLUGIN;
 	for (int i = 0; i < RE_NR_INSTANCE_TARGETS; i++)
 		instance->target[i] = -1;
@@ -74,9 +75,11 @@ static void unload_instance(struct RE_instance *instance)
 		free_string(instance->name);
 		instance->name = NULL;
 	}
-	// A billboard's motion holds frame animation state that the game can set
-	// before loading the instance data, so it must survive unloads.
-	if (instance->motion && instance->type != RE_ITYPE_BILLBOARD) {
+	// The motion of a billboard or a particle effect holds playback state that
+	// the game can set before loading the instance data, so it must survive
+	// unloads.
+	if (instance->motion && instance->type != RE_ITYPE_BILLBOARD
+	    && instance->type != RE_ITYPE_PARTICLE_EFFECT) {
 		motion_free(instance->motion);
 		instance->motion = NULL;
 	}
@@ -300,6 +303,7 @@ void RE_plugin_free(struct RE_plugin *plugin)
 	ht_free(plugin->effect_cache);
 	for (int i = 0; i < RE_NR_BACK_CGS; i++)
 		RE_back_cg_destroy(&plugin->back_cg[i]);
+	free(plugin->path_points);
 	xfree_aligned(plugin);
 }
 
@@ -334,9 +338,11 @@ bool RE_plugin_suspend(struct RE_plugin *plugin)
 	if (!plugin)
 		return false;
 	plugin->suspended = true;
-	struct sact_sprite *sp = sact_try_get_sprite(plugin->sprite);
-	if (sp)
-		sprite_set_show(sp, false);
+	if (plugin->version < RE_SEAL_PLUGIN) {
+		struct sact_sprite *sp = sact_try_get_sprite(plugin->sprite);
+		if (sp)
+			sprite_set_show(sp, false);
+	}
 	return true;
 }
 
@@ -345,9 +351,11 @@ bool RE_plugin_resume(struct RE_plugin *plugin)
 	if (!plugin)
 		return false;
 	plugin->suspended = false;
-	struct sact_sprite *sp = sact_try_get_sprite(plugin->sprite);
-	if (sp)
-		sprite_set_show(sp, true);
+	if (plugin->version < RE_SEAL_PLUGIN) {
+		struct sact_sprite *sp = sact_try_get_sprite(plugin->sprite);
+		if (sp)
+			sprite_set_show(sp, true);
+	}
 	return true;
 }
 
@@ -474,6 +482,7 @@ bool RE_instance_set_type(struct RE_instance *instance, int type)
 	case RE_ITYPE_SKINNED:
 		break;
 	case RE_ITYPE_BILLBOARD:
+	case RE_ITYPE_PARTICLE_EFFECT:
 		assert(!instance->motion);
 		instance->motion = xcalloc(1, sizeof(struct motion));
 		instance->motion->instance = instance;
@@ -485,8 +494,6 @@ bool RE_instance_set_type(struct RE_instance *instance, int type)
 		}
 		break;
 	case RE_ITYPE_SPECULAR_LIGHT:
-		break;
-	case RE_ITYPE_PARTICLE_EFFECT:
 		break;
 	case RE_ITYPE_PATH_LINE:
 		break;
@@ -589,11 +596,7 @@ bool RE_instance_load(struct RE_instance *instance, const char *name)
 				ht_put(instance->plugin->effect_cache, name, s3de);
 			}
 			instance->s3de_effect = s3de_effect_create(s3de, instance->plugin->aar);
-			if (!instance->motion) {
-				instance->motion = xcalloc(1, sizeof(struct motion));
-				instance->motion->instance = instance;
-				s3de_calc_frame_range(instance->s3de_effect->s3de, instance->motion);
-			}
+			s3de_calc_frame_range(instance->s3de_effect->s3de, instance->motion);
 		} else {
 			struct pae *pae = ht_get(instance->plugin->effect_cache, name, NULL);
 			if (!pae) {
@@ -603,11 +606,7 @@ bool RE_instance_load(struct RE_instance *instance, const char *name)
 				ht_put(instance->plugin->effect_cache, name, pae);
 			}
 			instance->effect = particle_effect_create(pae);
-			if (!instance->motion) {
-				instance->motion = xcalloc(1, sizeof(struct motion));
-				instance->motion->instance = instance;
-				pae_calc_frame_range(instance->effect->pae, instance->motion);
-			}
+			pae_calc_frame_range(instance->effect->pae, instance->motion);
 		}
 		return true;
 	case RE_ITYPE_BILLBOARD:
@@ -820,19 +819,16 @@ bool RE_instance_optimize_path_line(struct RE_instance *inst)
 	return collider_optimize_path(inst->model->collider);
 }
 
-bool RE_instance_calc_path_finder_intersect_eye_vec(struct RE_instance *inst, int mouse_x, int mouse_y, vec3 out)
+static void calc_eye_ray(struct RE_plugin *plugin, int view_x, int view_y, vec3 origin, vec3 direction)
 {
-	if (!inst || !inst->model || !inst->model->collider)
-		return false;
-
-	float ndc_x = 2.f * mouse_x / inst->plugin->renderer->viewport_width - 1.f;
-	float ndc_y = 1.f - 2.f * mouse_y / inst->plugin->renderer->viewport_height;
+	float ndc_x = 2.f * view_x / plugin->renderer->viewport_width - 1.f;
+	float ndc_y = 1.f - 2.f * view_y / plugin->renderer->viewport_height;
 	vec4 near = { ndc_x, ndc_y, -1.f, 1.f };
 	vec4 far  = { ndc_x, ndc_y,  1.f, 1.f };
 
 	mat4 inv_vp;
-	RE_calc_view_matrix(&inst->plugin->camera, NULL, inv_vp);
-	glm_mat4_mul(inst->plugin->proj_transform, inv_vp, inv_vp);
+	RE_calc_view_matrix(&plugin->camera, NULL, inv_vp);
+	glm_mat4_mul(plugin->proj_transform, inv_vp, inv_vp);
 	glm_mat4_inv(inv_vp, inv_vp);
 
 	glm_mat4_mulv(inv_vp, near, near);
@@ -840,12 +836,141 @@ bool RE_instance_calc_path_finder_intersect_eye_vec(struct RE_instance *inst, in
 	glm_vec3_divs(near, near[3], near);
 	glm_vec3_divs(far, far[3], far);
 
-	vec3 origin, direction;
 	glm_vec3_copy(near, origin);
 	glm_vec3_sub(far, near, direction);
 	glm_vec3_normalize(direction);
+}
 
+bool RE_instance_calc_path_finder_intersect_eye_vec(struct RE_instance *inst, int mouse_x, int mouse_y, vec3 out)
+{
+	if (!inst || !inst->model || !inst->model->collider)
+		return false;
+
+	vec3 origin, direction;
+	calc_eye_ray(inst->plugin, mouse_x, mouse_y, origin, direction);
 	return collider_raycast(inst->model->collider, origin, direction, out);
+}
+
+float RE_plugin_calc_2d_detection_height(struct RE_plugin *plugin, float x, float z)
+{
+	if (!plugin)
+		return 0.f;
+
+	bool found = false;
+	float height = 0.f;
+	for (int i = 0; i < plugin->nr_instances; i++) {
+		struct RE_instance *inst = plugin->instances[i];
+		if (!inst || !inst->model || !inst->model->collider)
+			continue;
+		vec2 local_xz = { x - inst->pos[0], z - inst->pos[2] };
+		float h;
+		if (!collider_height(inst->model->collider, local_xz, &h))
+			continue;
+		h += inst->pos[1];
+		if (!found || h > height)
+			height = h;
+		found = true;
+	}
+	return height;
+}
+
+bool RE_plugin_calc_2d_detection(struct RE_plugin *plugin, vec3 start, vec3 end, float radius, vec3 out)
+{
+	if (!plugin)
+		return false;
+
+	glm_vec3_copy(start, out);
+	if (plugin->nr_instances == 0)
+		return true;
+
+	// The colliders of all instances make one continuous surface.
+	struct placed_collider *colliders = xcalloc(plugin->nr_instances, sizeof(struct placed_collider));
+	int nr_colliders = 0;
+	for (int i = 0; i < plugin->nr_instances; i++) {
+		struct RE_instance *inst = plugin->instances[i];
+		if (!inst || !inst->model || !inst->model->collider)
+			continue;
+		colliders[nr_colliders].collider = inst->model->collider;
+		colliders[nr_colliders].offset[0] = inst->pos[0];
+		colliders[nr_colliders].offset[1] = inst->pos[2];
+		nr_colliders++;
+	}
+	vec2 p0 = { start[0], start[2] };
+	vec2 p1 = { end[0], end[2] };
+	vec2 p2;
+	if (check_collision_multi(colliders, nr_colliders, p0, p1, radius, p2)) {
+		out[0] = p2[0];
+		out[2] = p2[1];
+		out[1] = RE_plugin_calc_2d_detection_height(plugin, out[0], out[2]);
+	}
+	free(colliders);
+	return true;
+}
+
+bool RE_plugin_find_path(struct RE_plugin *plugin, vec3 start, vec3 goal)
+{
+	if (!plugin)
+		return false;
+
+	struct collider **colliders = xcalloc(plugin->nr_instances + 1, sizeof(struct collider *));
+	vec3 *offsets = xcalloc(plugin->nr_instances + 1, sizeof(vec3));
+	int nr_colliders = 0;
+	for (int i = 0; i < plugin->nr_instances; i++) {
+		struct RE_instance *inst = plugin->instances[i];
+		if (!inst || !inst->model || !inst->model->collider || inst->model->collider->raycast_only)
+			continue;
+		colliders[nr_colliders] = inst->model->collider;
+		glm_vec3_copy(inst->pos, offsets[nr_colliders]);
+		nr_colliders++;
+	}
+	struct collider *merged = collider_merge(colliders, offsets, nr_colliders);
+	free(offsets);
+	free(colliders);
+
+	mat4 vp_transform;
+	RE_calc_view_matrix(&plugin->camera, NULL, vp_transform);
+	glm_mat4_mul(plugin->proj_transform, vp_transform, vp_transform);
+	free(plugin->path_points);
+	plugin->path_points = NULL;
+	plugin->nr_path_points = 0;
+	bool found = collider_find_path(merged, start, goal, vp_transform);
+	if (found) {
+		collider_optimize_path(merged);
+		plugin->path_points = merged->path_points;
+		plugin->nr_path_points = merged->nr_path_points;
+		merged->path_points = NULL;
+	}
+	collider_free(merged);
+	return found;
+}
+
+bool RE_plugin_calc_2d_detection_intersect_eye_vector(struct RE_plugin *plugin, int view_x, int view_y, vec3 out)
+{
+	if (!plugin || !plugin->renderer
+			|| view_x < 0 || view_x >= plugin->renderer->viewport_width
+			|| view_y < 0 || view_y >= plugin->renderer->viewport_height)
+		return false;
+
+	vec3 origin, direction;
+	calc_eye_ray(plugin, view_x, view_y, origin, direction);
+	bool found = false;
+	float nearest = 0.f;
+	for (int i = 0; i < plugin->nr_instances; i++) {
+		struct RE_instance *inst = plugin->instances[i];
+		if (!inst || !inst->model || !inst->model->collider)
+			continue;
+		vec3 local_origin, hit;
+		glm_vec3_sub(origin, inst->pos, local_origin);
+		if (!collider_raycast(inst->model->collider, local_origin, direction, hit))
+			continue;
+		float distance = glm_vec3_distance2(local_origin, hit);
+		if (!found || distance < nearest) {
+			nearest = distance;
+			glm_vec3_add(hit, inst->pos, out);
+		}
+		found = true;
+	}
+	return found;
 }
 
 bool RE_plugin_transform_pos_to_view_pos(struct RE_plugin *plugin, float x, float y, float z, int *view_x, int *view_y)

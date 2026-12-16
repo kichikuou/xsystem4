@@ -61,6 +61,9 @@ bool PE_SetNumeralLinkedCGNumberWidthWidthList_by_index(int parts_no, int cg_no,
 bool PE_SetNumeralLinkedCGNumberWidthWidthList(int parts_no, struct string *cg_name,
 		int w0, int w1, int w2, int w3, int w4, int w5, int w6, int w7, int w8,
 		int w9, int w_minus, int w_comma, int state);
+void PE_SetNumeralFont(int parts_no, int type, int size, int r, int g, int b,
+		float bold_weight, int edge_r, int edge_g, int edge_b, float edge_weight, int state);
+void PE_SetNumeralFullPitch(int parts_no, bool full_width, int state);
 bool PE_SetNumeralNumber(int parts_no, int n, int state);
 bool PE_SetNumeralShowComma(int parts_no, bool show_comma, int state);
 bool PE_SetNumeralSpace(int parts_no, int space, int state);
@@ -116,11 +119,19 @@ void PE_SetInputState(int parts_no, int state);
 int PE_GetInputState(int parts_no);
 bool PE_SetPartsRectangleDetectionSize(int parts_no, int w, int h, int state);
 bool PE_SetPartsCGDetectionSize(int parts_no, struct string *cg_name, int state);
+void PE_set_want_save_is_back_scene(bool enabled);
 bool PE_Save(struct page **buffer);
 bool PE_SaveWithoutHideParts(struct page **buffer);
 bool PE_Load(struct page **buffer);
-int PE_AddController(int index);
-void PE_RemoveController(struct page **erase_number_list, int index);
+bool PE_SaveBackScene(struct page **buffer);
+bool PE_LoadBackScene(struct page **buffer);
+void PE_ClearBackScene(void);
+void PE_SetFontColorForBackScene(int parts_no, int r, int g, int b, int state);
+void PE_SetMulColorForBackScene(int parts_no, int r, int g, int b);
+void PE_SetAlphaForBackScene(int parts_no, int alpha);
+void PE_SetShowForBackScene(int parts_no, bool show);
+int PE_AddController(int controller_id);
+void PE_RemoveController(struct page **erase_number_list, int controller_id);
 bool PE_CreateParts3DLayerPluginID(int parts_no, int state);
 int PE_GetParts3DLayerPluginID(int parts_no, int state);
 bool PE_ReleaseParts3DLayerPluginID(int parts_no, int state);
@@ -139,9 +150,50 @@ int PE_get_movie_sprite(int parts_no, int state);
 float PE_parts_get_absolute_x(int parts_no);
 float PE_parts_get_absolute_y(int parts_no);
 int PE_parts_get_absolute_z(int parts_no);
+int PE_parts_get_absolute_max_z(int parts_no);
 void PE_parts_set_lock_input_state(int parts_no, bool lock);
 
 // construction.c
+
+enum parts_cp_command_type {
+	PARTS_CP_CMD_CREATE = 0,
+	PARTS_CP_CMD_CREATE_PIXEL_ONLY = 1,
+	PARTS_CP_CMD_CREATE_CG = 2,
+	PARTS_CP_CMD_FILL = 3,
+	PARTS_CP_CMD_FILL_ALPHA_COLOR = 4,
+	PARTS_CP_CMD_FILL_AMAP = 5,
+	PARTS_CP_CMD_FILL_WITH_ALPHA = 6,
+	PARTS_CP_CMD_DRAW_TEXT = 7,
+	PARTS_CP_CMD_COPY_TEXT = 8,
+	PARTS_CP_CMD_FILL_GRADATION_HORIZON = 9,
+	PARTS_CP_CMD_DRAW_RECT = 10,
+	PARTS_CP_CMD_CUT_CG_BLEND = 11,
+	PARTS_CP_CMD_CUT_CG_COPY = 12,
+	PARTS_CP_CMD_CUT_CG_SCALE_BLEND = 13,
+	PARTS_CP_CMD_CUT_CG_SCALE_COPY = 14,
+	PARTS_CP_CMD_GRAY_FILTER = 15,
+	PARTS_CP_CMD_ADD_FILTER = 16,
+	PARTS_CP_CMD_MUL_FILTER = 17,
+	PARTS_CP_CMD_DRAW_LINE = 18,
+};
+
+struct parts_cp_command {
+	enum parts_cp_command_type type;
+	int interp_type;
+	int sx, sy, sw, sh;
+	int dx, dy, dx2, dy2, dw, dh;
+	int r, g, b, a;
+	int char_space, line_space;
+	int font_type, font_size;
+	int font_r, font_g, font_b;
+	int edge_r, edge_g, edge_b;
+	float bold_weight, edge_weight;
+	bool full_size;
+	struct string *text;
+	struct string *cg_name;
+};
+
+void PE_add_construct_process(int parts_no, int state, const struct parts_cp_command *cmd);
 bool PE_AddCreateToPartsConstructionProcess(int parts_no, int w, int h, int state);
 bool PE_AddCreatePixelOnlyToPartsConstructionProcess(int parts_no, int w, int h, int state);
 bool PE_AddCreateCGToProcess(int parts_no, struct string *cg_name, int state);
@@ -154,9 +206,15 @@ bool PE_AddFillWithAlphaToPartsConstructionProcess(int parts_no, int x, int y, i
 		int r, int g, int b, int a, int state);
 bool PE_AddDrawRectToPartsConstructionProcess(int parts_no, int x, int y, int w, int h,
 		int r, int g, int b, int state);
+bool PE_AddDrawLineToPartsConstructionProcess(int parts_no, int x1, int y1, int x2, int y2,
+		int r, int g, int b, int a, int state);
 bool PE_AddDrawCutCGToPartsConstructionProcess(int parts_no, struct string *cg_name,
 		int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh, int interp_type, int state);
 bool PE_AddCopyCutCGToPartsConstructionProcess(int parts_no, struct string *cg_name,
+		int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh, int interp_type, int state);
+bool PE_AddDrawCutCGScaleToPartsConstructionProcess(int parts_no, struct string *cg_name,
+		int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh, int interp_type, int state);
+bool PE_AddCopyCutCGScaleToPartsConstructionProcess(int parts_no, struct string *cg_name,
 		int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh, int interp_type, int state);
 bool PE_AddGrayFilterToPartsConstructionProcess(int parts_no, int x, int y, int w, int h,
 		bool full_size, int state);
@@ -186,6 +244,8 @@ int PE_GetOnCursorShowLinkPartsNumber(int parts_no);
 bool PE_SetPartsOnCursorSoundNumber(int parts_no, int sound_no);
 bool PE_SetPartsClickSoundNumber(int parts_no, int sound_no);
 bool PE_SetClickMissSoundNumber(int sound_no);
+void PE_SetClickMissSoundName(struct string *sound_name);
+void PE_SetPartsSoundName(int parts_no, struct string *sound_name, int state);
 void PE_BeginInput(void);
 void PE_EndInput(void);
 int PE_GetClickPartsNumber(void);
@@ -242,6 +302,7 @@ void PE_AddMotionRotateZ_curve(int parts_no, float begin, float end, int begin_t
 		struct string *curve_name);
 void PE_AddMotionVibrationSize(int parts_no, int begin_w, int begin_h, int begin_t, int end_t);
 void PE_AddMotionSound(int sound_no, int begin_t);
+void PE_AddMotionSound_by_name(struct string *sound_name, int begin_t);
 void PE_AddWholeMotionVibrationSize(int begin_w, int begin_h, int begin_t, int end_t);
 void PE_BeginMotion(void);
 void PE_EndMotion(void);
@@ -258,6 +319,7 @@ struct string *PE_GetText(int parts_no, int state);
 bool PE_AddPartsText(int parts_no, struct string *text, int state);
 bool PE_SetPartsTextSurfaceArea(int parts_no, int x, int y, int w, int h, int state);
 bool PE_SetFont(int parts_no, int type, int size, int r, int g, int b, float bold_weight, int edge_r, int edge_g, int edge_b, float edge_weight, int state);
+void PE_GetFont(int parts_no, int *type, int *size, int *r, int *g, int *b, float *bold_weight, int *edge_r, int *edge_g, int *edge_b, float *edge_weight, int state);
 bool PE_SetPartsFontType(int parts_no, int type, int state);
 bool PE_SetPartsFontSize(int parts_no, int size, int state);
 bool PE_SetPartsFontColor(int parts_no, int r, int g, int b, int state);
@@ -265,7 +327,9 @@ bool PE_SetPartsFontBoldWeight(int parts_no, float bold_weight, int state);
 bool PE_SetPartsFontEdgeColor(int parts_no, int r, int g, int b, int state);
 bool PE_SetPartsFontEdgeWeight(int parts_no, float edge_weight, int state);
 bool PE_SetTextCharSpace(int parts_no, int char_space, int state);
+int PE_GetTextCharSpace(int parts_no, int state);
 bool PE_SetTextLineSpace(int parts_no, int line_space, int state);
+int PE_GetTextLineSpace(int parts_no, int state);
 
 // flash.c
 bool PE_ExistsFlashFile(struct string *flash_filename);
@@ -283,6 +347,7 @@ int PE_GetPartsFlashEndFrame(int parts_no, int state);
 // flat.c
 bool PE_ExistsFlatFile(struct string *filename);
 bool PE_SetPartsFlat(int parts_no, struct string *filename, int state);
+void PE_ChangeFlatCG(int parts_no, struct string *old_name, struct string *new_name, int state);
 bool PE_IsPartsFlatEnd(int parts_no, int state);
 int PE_GetPartsFlatCurrentFrameNumber(int parts_no, int state);
 bool PE_BackPartsFlatBeginFrame(int parts_no, int state);
@@ -293,6 +358,35 @@ bool PE_StopPartsFlat(int parts_no, int state);
 bool PE_StartPartsFlat(int parts_no, int state);
 bool PE_GoFramePartsFlat(int parts_no, int frame_no, int state);
 int PE_GetPartsFlatEndFrame(int parts_no, int state);
+void PE_SetFlatUpdateSpeedRate(int parts_no, float rate, int state);
+
+// button.c
+void PE_SetButtonSize(int parts_no, int width, int height);
+void PE_SetButtonEnable(int parts_no, bool enabled);
+void PE_SetButtonText(int parts_no, struct string *text);
+
+// checkbox.c
+void PE_CheckBoxChecked(int parts_no, bool checked);
+bool PE_IsCheckBoxChecked(int parts_no);
+void PE_SetCheckBoxColor(int parts_no, int r, int g, int b);
+
+// scrollbar.c
+void PE_SetVScrollbarTotalSize(int parts_no, int size);
+void PE_SetHScrollbarTotalSize(int parts_no, int size);
+void PE_SetVScrollbarViewSize(int parts_no, int size);
+void PE_SetHScrollbarViewSize(int parts_no, int size);
+void PE_SetVScrollbarScrollPos(int parts_no, int pos);
+void PE_SetHScrollbarScrollPos(int parts_no, int pos);
+void PE_SetVScrollbarScrollRate(int parts_no, float rate);
+void PE_SetHScrollbarScrollRate(int parts_no, float rate);
+int PE_GetVScrollbarViewSize(int parts_no);
+int PE_GetHScrollbarViewSize(int parts_no);
+int PE_GetVScrollbarScrollPos(int parts_no);
+int PE_GetHScrollbarScrollPos(int parts_no);
+float PE_GetVScrollbarScrollRate(int parts_no);
+float PE_GetHScrollbarScrollRate(int parts_no);
+int PE_GetVScrollbarMoveSizeByButton(int parts_no);
+int PE_GetHScrollbarMoveSizeByButton(int parts_no);
 
 // layoutbox.c
 void PE_SetLayoutBoxLayoutType(int parts_no, int type);
@@ -312,5 +406,27 @@ int PE_get_layoutbox_padding_top(int parts_no);
 int PE_get_layoutbox_padding_bottom(int parts_no);
 int PE_get_layoutbox_padding_left(int parts_no);
 int PE_get_layoutbox_padding_right(int parts_no);
+
+// activity.c
+bool PE_ReleaseActivity(struct string *name, struct page **erase_number_list);
+bool PE_activity_read_file(struct string *name, struct string *filename);
+bool PE_activity_is_loaded(struct string *name);
+int PE_activity_numof_parts(struct string *name);
+bool PE_activity_get_parts(struct string *name, int index, struct string **parts_name,
+		int *number);
+bool PE_activity_is_exist_parts_by_name(struct string *name, struct string *parts_name);
+bool PE_activity_is_exist_parts_by_number(struct string *name, int number);
+int PE_activity_get_parts_number(struct string *name, struct string *parts_name);
+void PE_activity_get_parts_name(struct string *name, int number, struct string **parts_name);
+bool PE_activity_is_exist_file(struct string *filename);
+bool PE_activity_is_exist_intent_data(struct string *name, struct string *parts_name);
+int PE_activity_numof_intent_data_destination(struct string *name, struct string *parts_name);
+void PE_activity_get_intent_data_destination(struct string *name, struct string *parts_name,
+		int index, struct string **destination);
+int PE_activity_get_intent_data_type(struct string *name, struct string *parts_name);
+void PE_activity_get_func(struct string *name, struct string *parts_name, int state,
+		struct string *map_id, struct string **function);
+int PE_activity_numof_end_key(struct string *name);
+int PE_activity_get_end_key(struct string *name, int index);
 
 #endif /* SYSTEM4_PARTS_H */

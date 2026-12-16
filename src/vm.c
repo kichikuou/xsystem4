@@ -343,6 +343,7 @@ static void scenario_jump(int address)
 		unref_call_frame(&call_stack[i]);
 	}
 	call_stack_ptr = 0;
+	stack_ptr = 0;
 	instr_ptr = address;
 }
 
@@ -361,6 +362,7 @@ static void scenario_call(int slot)
 		.struct_page = -1,
 	};
 	call_stack_ptr = 1;
+	stack_ptr = 0;
 	instr_ptr = ain->functions[fno].address;
 }
 
@@ -999,6 +1001,7 @@ static enum opcode execute_instruction(enum opcode opcode)
 		stack_push(v);
 		break;
 	}
+	case CHECKUDO:
 	case DELETE: {
 		int slot = stack_pop().i;
 		if (slot != -1)
@@ -1621,6 +1624,9 @@ static enum opcode execute_instruction(enum opcode opcode)
 	case S_GETPART: {
 		int len = stack_pop().i; // length
 		int i = stack_pop().i; // index
+		// Since Sys43VM, a negative end position means copying through the end.
+		if (AIN_VERSION_GTE(ain, 6, 1) && len < -max(i, 0))
+			len = INT32_MAX;
 		struct string *s = string_copy(stack_peek_string(0), i, len);
 		heap_unref(stack_pop().i);
 		stack_push_string(s);
