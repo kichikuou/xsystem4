@@ -138,12 +138,11 @@ static int audio_callback(sts_mixer_sample_t *sample, void *data)
 	}
 
 	if (!frame) {
-		free(sample->data);
 		sample->length = 0;
-		sample->data = NULL;
 		mc->voice = -1;
 		return STS_STREAM_COMPLETE;
 	}
+	// Copy the samples, since the decoder reuses its buffer for the next frame.
 	sample->length = frame->count * 2;
 	memcpy(sample->data, frame->interleaved, sample->length * sizeof(float));
 
@@ -228,10 +227,9 @@ struct movie_context *movie_load(const char *filename)
 
 void movie_free(struct movie_context *mc)
 {
-	if (mc->voice >= 0) {
+	if (mc->voice >= 0)
 		mixer_stream_stop(mc->voice);
-		free(mc->sts_stream.sample.data);
-	}
+	free(mc->sts_stream.sample.data);
 
 	if (mc->plm)
 		plm_destroy(mc->plm);
@@ -241,7 +239,11 @@ void movie_free(struct movie_context *mc)
 	free(mc);
 }
 
-void prepare_audio_frame(struct movie_context *mc)
+/*
+ * Decode the next audio frame in advance, so that the audio callback doesn't
+ * have to wait for the decoder.
+ */
+static void prepare_audio_frame(struct movie_context *mc)
 {
 	if (mc->pending_audio_frame)
 		return;
@@ -253,6 +255,8 @@ void prepare_audio_frame(struct movie_context *mc)
 
 bool movie_play(struct movie_context *mc)
 {
+	prepare_audio_frame(mc);
+
 	// Start the audio stream.
 	mc->stream_time_origin = SDL_GetTicks();
 	mc->sts_stream.userdata = mc;
@@ -261,7 +265,6 @@ bool movie_play(struct movie_context *mc)
 	mc->sts_stream.sample.audio_format = STS_MIXER_SAMPLE_FORMAT_FLOAT;
 	mc->sts_stream.sample.data = xmalloc(PLM_AUDIO_SAMPLES_PER_FRAME * 2 * sizeof(float));
 	mc->voice = mixer_stream_play(&mc->sts_stream, mc->volume);
-	prepare_audio_frame(mc);
 	return true;
 }
 

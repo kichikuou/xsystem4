@@ -314,7 +314,8 @@ bool PE_AddDrawLineToPartsConstructionProcess(int parts_no, int x1, int y1, int 
 static bool add_text_to_cproc(int parts_no, int x, int y, struct string *text,
 		int type, int size, int r, int g, int b, float bold_weight,
 		int edge_r, int edge_g, int edge_b, float edge_weight,
-		int char_space, int line_space, int state, enum parts_cp_op_type op_type)
+		int char_space, int line_space, float scale_x, float space_scale_x,
+		float x_offset, bool advance_edges, int state, enum parts_cp_op_type op_type)
 {
 	if (!parts_state_valid(--state))
 		return false;
@@ -326,6 +327,7 @@ static bool add_text_to_cproc(int parts_no, int x, int y, struct string *text,
 		.x = x,
 		.y = y,
 		.line_space = line_space,
+		.x_offset = x_offset,
 		.style = {
 			.face = type,
 			.size = size,
@@ -337,17 +339,16 @@ static bool add_text_to_cproc(int parts_no, int x, int y, struct string *text,
 			.edge_down = edge_weight,
 			.color = { r, g, b, 255 },
 			.edge_color = { edge_r, edge_g, edge_b, 255 },
-			.scale_x = 1.0f,
-			.space_scale_x = 1.0f,
-			.font_spacing = char_space
+			.scale_x = scale_x,
+			.space_scale_x = space_scale_x,
+			.font_spacing = char_space,
+			.advance_edges = advance_edges
 		}
 	};
 
 	parts_add_cp_op(get_cproc(parts_no, state), op);
 	return true;
-
 }
-
 
 bool PE_AddDrawTextToPartsConstructionProcess(int parts_no, int x, int y, struct string *text,
 		int type, int size, int r, int g, int b, float bold_weight,
@@ -355,8 +356,8 @@ bool PE_AddDrawTextToPartsConstructionProcess(int parts_no, int x, int y, struct
 		int char_space, int line_space, int state)
 {
 	return add_text_to_cproc(parts_no, x, y, text, type, size, r, g, b, bold_weight,
-			edge_r, edge_g, edge_b, edge_weight, char_space, line_space, state,
-			PARTS_CP_DRAW_TEXT);
+			edge_r, edge_g, edge_b, edge_weight, char_space, line_space,
+			1.0f, 1.0f, 0.0f, true, state, PARTS_CP_DRAW_TEXT);
 }
 
 bool PE_AddCopyTextToPartsConstructionProcess(int parts_no, int x, int y, struct string *text,
@@ -365,8 +366,30 @@ bool PE_AddCopyTextToPartsConstructionProcess(int parts_no, int x, int y, struct
 		int char_space, int line_space, int state)
 {
 	return add_text_to_cproc(parts_no, x, y, text, type, size, r, g, b, bold_weight,
-			edge_r, edge_g, edge_b, edge_weight, char_space, line_space, state,
-			PARTS_CP_COPY_TEXT);
+			edge_r, edge_g, edge_b, edge_weight, char_space, line_space,
+			1.0f, 1.0f, 0.0f, true, state, PARTS_CP_COPY_TEXT);
+}
+
+bool PE_Parts_AddDrawTextToPartsConstructionProcess2(int parts_no, int x, int y,
+		struct string *text, int type, int size, int r, int g, int b,
+		float bold_weight, int edge_r, int edge_g, int edge_b, float edge_weight,
+		float char_space, float x_offset, float scale_x, float space_scale_x,
+		int line_space, int state)
+{
+	return add_text_to_cproc(parts_no, x, y, text, type, size, r, g, b, bold_weight,
+			edge_r, edge_g, edge_b, edge_weight, char_space, line_space,
+			scale_x, space_scale_x, x_offset, false, state, PARTS_CP_DRAW_TEXT);
+}
+
+bool PE_Parts_AddCopyTextToPartsConstructionProcess2(int parts_no, int x, int y,
+		struct string *text, int type, int size, int r, int g, int b,
+		float bold_weight, int edge_r, int edge_g, int edge_b, float edge_weight,
+		float char_space, float x_offset, float scale_x, float space_scale_x,
+		int line_space, int state)
+{
+	return add_text_to_cproc(parts_no, x, y, text, type, size, r, g, b, bold_weight,
+			edge_r, edge_g, edge_b, edge_weight, char_space, line_space,
+			scale_x, space_scale_x, x_offset, false, state, PARTS_CP_COPY_TEXT);
 }
 
 void PE_add_construct_process(int parts_no, int state, const struct parts_cp_command *cmd)
@@ -496,6 +519,9 @@ static bool build_fill(struct parts_construction_process *cproc, struct parts_cp
 {
 	if (!cproc->common.texture.handle)
 		return false;
+	// XXX: original engine returns true but doesn't draw the parts object
+	if (op->w == 0 || op->h == 0)
+		return true;
 	gfx_fill(&cproc->common.texture, op->x, op->y, op->w, op->h, op->r, op->g, op->b);
 	return true;
 }
@@ -504,6 +530,8 @@ static bool build_fill_alpha_color(struct parts_construction_process *cproc, str
 {
 	if (!cproc->common.texture.handle)
 		return false;
+	if (op->w == 0 || op->h == 0)
+		return true;
 	gfx_fill_alpha_color(&cproc->common.texture, op->x, op->y, op->w, op->h, op->r, op->g, op->b, op->a);
 	return true;
 }
@@ -512,6 +540,8 @@ static bool build_fill_amap(struct parts_construction_process *cproc, struct par
 {
 	if (!cproc->common.texture.handle)
 		return false;
+	if (op->w == 0 || op->h == 0)
+		return true;
 	gfx_fill_amap(&cproc->common.texture, op->x, op->y, op->w, op->h, op->a);
 	return true;
 }
@@ -520,6 +550,8 @@ static bool build_fill_with_alpha(struct parts_construction_process *cproc, stru
 {
 	if (!cproc->common.texture.handle)
 		return false;
+	if (op->w == 0 || op->h == 0)
+		return true;
 	gfx_fill_with_alpha(&cproc->common.texture, op->x, op->y, op->w, op->h, op->r, op->g, op->b, op->a);
 	return true;
 }
@@ -528,6 +560,8 @@ static bool build_draw_rect(struct parts_construction_process *cproc, struct par
 {
 	if (!cproc->common.texture.handle)
 		return false;
+	if (op->w == 0 || op->h == 0)
+		return true;
 	int x2 = op->x + op->w - 1;
 	int y2 = op->y + op->h - 1;
 	gfx_draw_line(&cproc->common.texture, op->x, op->y, x2, op->y, op->r, op->g, op->b);
@@ -597,13 +631,14 @@ static void build_text(struct parts_construction_process *cproc, struct parts_cp
 		if (end)
 			*end = 0;
 		if (!blend) {
-			int w = ceilf(gfx_size_text(&op->style, line));
+			int w = ceilf(op->x_offset + gfx_size_text(&op->style, line));
 			int h = ceilf(op->style.size + op->style.edge_up + op->style.edge_down);
 			gfx_fill_with_alpha(&cproc->common.texture, op->x, y, w, h,
 					op->style.edge_color.r, op->style.edge_color.g,
 					op->style.edge_color.b, 0);
 		}
-		gfx_render_text(&cproc->common.texture, op->x, y, line, &op->style, blend);
+		gfx_render_text(&cproc->common.texture, op->x + op->x_offset, y, line,
+				&op->style, blend);
 		if (!end)
 			break;
 		line = end + 1;

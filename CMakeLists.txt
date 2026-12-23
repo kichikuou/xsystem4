@@ -200,10 +200,12 @@ target_sources(xsystem4 PRIVATE
   src/hll/PlayDemo.c
   src/hll/PlayMovie.c
   src/hll/ReignEngine.c
+  src/hll/ReplaceText.c
   src/hll/SACT2.c
   src/hll/SengokuRanceFont.c
   src/hll/SoundFilePlayer.c
   src/hll/Sound2ex.c
+  src/hll/SteamAdapter.c
   src/hll/StoatSpriteEngine.c
   src/hll/StretchHelper.c
   src/hll/SystemService.c
